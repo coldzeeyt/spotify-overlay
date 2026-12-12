@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Now Playing</title>
+<style>
+  html, body { margin: 0; background: transparent; font-family: "Segoe UI", Tahoma, Arial, sans-serif; }
+  body { padding: 10px; }
+
+  #card {
+    display: none; align-items: center; gap: 14px;
+    width: 520px; box-sizing: border-box; padding: 12px;
+    background: #f5f0e6; color: #111; border: 2px solid #111;
+    transition: opacity .4s;
+  }
+  body.dark #card { background: #111; color: #f5f0e6; border-color: #f5f0e6; }
+  #card.show { display: flex; }
+  #card.fade { opacity: 0; }
+
+  #art { width: 96px; height: 96px; flex: none; object-fit: cover; border: 1px solid currentColor; background: #999; }
+  #info { flex: 1; min-width: 0; }
+  #title, #artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #title { font-size: 22px; font-weight: 700; line-height: 1.2; }
+  #artist { font-size: 16px; margin-top: 2px; opacity: .7; }
+  #bar { height: 6px; border: 1px solid currentColor; margin-top: 12px; }
+  #fill { height: 100%; width: 0; background: currentColor; }
+  #times { display: flex; justify-content: space-between; margin-top: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+
+  #setup {
+    display: none; width: 380px; padding: 16px; background: #fff; color: #111;
+    border: 1px solid #888; font-size: 14px;
+  }
+  #setup.show { display: block; }
+  #setup h1 { font-size: 16px; margin: 0 0 8px; }
+  #setup p { margin: 0 0 10px; line-height: 1.4; }
+  #setup input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #888; border-radius: 0; font: inherit; margin-bottom: 10px; }
+  #setup button { padding: 6px 14px; border: 1px solid #555; border-radius: 0; background: #eee; font: inherit; cursor: pointer; }
+  #setup button:hover { background: #ddd; }
+  #err { color: #a00; margin-top: 10px; }
+</style>
+</head>
+<body>
+
+<div id="card">
+  <img id="art" alt="">
+  <div id="info">
+    <div id="title"></div>
+    <div id="artist"></div>
+    <div id="bar"><div id="fill"></div></div>
+    <div id="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+  </div>
+</div>
+
+<div id="setup">
+  <h1>Connect Spotify</h1>
+  <p id="redirectNote"></p>
+  <input id="clientInput" placeholder="Spotify Client ID">
+  <button id="connectBtn">Connect</button>
+  <div id="err"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'user-read-currently-playing user-read-playback-state';
+
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
+  del: k => { try { localStorage.removeItem(k); } catch (e) {} }
+};
+
+if (params.get('reset') === '1') ['np_client','np_access','np_refresh','np_expires','np_verifier','np_return'].forEach(store.del);
+if (params.get('theme') === 'dark') document.body.classList.add('dark');
+if (params.get('width')) $('card').style.width = parseInt(params.get('width'), 10) + 'px';
+const hidePaused = params.get('hidepaused') === '1';
+
+let clientId = params.get('client_id') || store.get('np_client');
+
+// ---------- display ----------
+let track = null, progress = 0, fetchedAt = 0, playing = false, lastId = null;
+
+function fmt(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function show(t) {
+  const card = $('card');
+  if (!t) { card.classList.remove('show'); lastId = null; return; }
+  if (t.id !== lastId) {
+    const swap = () => {
+      $('title').textContent = t.title;
+      $('artist').textContent = t.artist;
+      if (t.art) $('art').src = t.art; else $('art').removeAttribute('src');
+      card.classList.remove('fade');
+    };
+    if (lastId && card.classList.contains('show')) { card.classList.add('fade'); setTimeout(swap, 400); }
+    else swap();
+    lastId = t.id;
+  }
+  card.classList.add('show');
+}
+
+function tick() {
+  if (track) {
+    const now = playing ? progress + (performance.now() - fetchedAt) : progress;
+    const cur = Math.min(track.duration, now);
+    $('fill').style.width = (cur / track.duration * 100) + '%';
+    $('cur').textContent = fmt(cur);
+    $('dur').textContent = fmt(track.duration);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---------- auth (PKCE) ----------
+function randomString(n) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const a = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(a, b => chars[b % chars.length]).join('');
+}
+async function challengeFor(verifier) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function login() {
+  const id = $('clientInput').value.trim() || clientId;
+  if (!id) { $('err').textContent = 'Paste your Client ID first.'; return; }
+  store.set('np_client', id);
+  const verifier = randomString(64);
+  store.set('np_verifier', verifier);
+  store.set('np_return', location.search);
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: id, scope: SCOPES, redirect_uri: REDIRECT,
+    code_challenge_method: 'S256', code_challenge: await challengeFor(verifier)
+  });
+  location.href = 'https://accounts.spotify.com/authorize?' + q;
+}
+
+function saveTokens(j) {
+  store.set('np_access', j.access_token);
+  store.set('np_expires', String(Date.now() + (j.expires_in - 60) * 1000));
+  if (j.refresh_token) store.set('np_refresh', j.refresh_token);
+}
+
+async function tokenRequest(body) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(body)
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error_description || j.error || 'Token request failed');
+  saveTokens(j);
+}
+
+async function refresh() {
+  const rt = store.get('np_refresh');
+  if (!rt) throw new Error('Not connected');
+  await tokenRequest({ grant_type: 'refresh_token', refresh_token: rt, client_id: clientId });
+}
+
+async function accessToken() {
+  if (!store.get('np_access') || Date.now() > Number(store.get('np_expires') || 0)) await refresh();
+  return store.get('np_access');
+}
+
+// ---------- polling ----------
+let pollTimer = null;
+async function poll(retried) {
+  let wait = 2500;
+  try {
+    const r = await fetch('https://api.spotify.com/v1/me/player/currently-playing?additional_types=episode', {
+      headers: { Authorization: 'Bearer ' + await accessToken() }
+    });
+    if (r.status === 401 && !retried) { await refresh(); return poll(true); }
+    if (r.status === 429) wait = (Number(r.headers.get('Retry-After')) || 5) * 1000;
+    else if (r.status === 204) { track = null; show(null); }
+    else if (r.ok) {
+      const d = await r.json();
+      const it = d.item;
+      if (!it || (hidePaused && !d.is_playing)) { track = null; show(null); }
+      else {
+        const isEp = it.type === 'episode';
+        const imgs = isEp ? (it.images || it.show?.images || []) : (it.album?.images || []);
+        track = {
+          id: it.id,
+          title: it.name,
+          artist: isEp ? (it.show?.name || '') : it.artists.map(a => a.name).join(', '),
+          art: imgs[0]?.url || '',
+          duration: it.duration_ms
+        };
+        progress = d.progress_ms || 0;
+        fetchedAt = performance.now();
+        playing = d.is_playing;
+        show(track);
+      }
+    }
+  } catch (e) {
+    if (/Not connected|invalid_grant|Refresh token revoked/i.test(e.message)) { showSetup(e.message); return; }
+    wait = 5000;
+  }
+  pollTimer = setTimeout(poll, wait);
+}
+
+function showSetup(msg) {
+  $('card').classList.remove('show');
+  $('setup').classList.add('show');
+  $('redirectNote').textContent = 'Redirect URI to add in your Spotify app: ' + REDIRECT;
+  if (clientId) $('clientInput').value = clientId;
+  if (msg && msg !== 'Not connected') $('err').textContent = msg;
+}
+$('connectBtn').onclick = login;
+
+// ---------- demo ----------
+function demo() {
+  track = { id: 'demo', title: 'Song Title Goes Here', artist: 'Artist Name', art: '', duration: 214000 };
+  progress = 61000; fetchedAt = performance.now(); playing = true;
+  show(track);
+}
+
+// ---------- start ----------
+(async () => {
+  if (params.get('demo') === '1') return demo();
+
+  if (params.has('code')) {
+    try {
+      clientId = store.get('np_client');
+      await tokenRequest({
+        grant_type: 'authorization_code', code: params.get('code'), redirect_uri: REDIRECT,
+        client_id: clientId, code_verifier: store.get('np_verifier')
+      });
+      store.del('np_verifier');
+    } catch (e) { history.replaceState(null, '', REDIRECT); return showSetup(e.message); }
+    history.replaceState(null, '', REDIRECT + (store.get('np_return') || ''));
+  } else if (params.has('error')) {
+    history.replaceState(null, '', REDIRECT);
+    return showSetup('Spotify said: ' + params.get('error'));
+  }
+
+  if (!store.get('np_refresh') || !clientId) return showSetup();
+  poll();
+})();
+</script>
+</body>
+</html>
